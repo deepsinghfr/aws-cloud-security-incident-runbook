@@ -1,0 +1,262 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Lab monitoring and automated response for S3 public exposure and unrestricted SSH/RDP ingress.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address for SNS alerts; confirm the subscription after deployment.
+  EnableAutoRemediation:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Enable automatic remediation only after testing in an isolated lab.
+  CreatePublicLabBucket:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Creates a deliberately public, empty lab bucket. Use only in a disposable test account.
+
+Conditions:
+  AutoRemediate: !Equals [!Ref EnableAutoRemediation, 'true']
+  CreateVulnerableBucket: !Equals [!Ref CreatePublicLabBucket, 'true']
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Cloud Security Incident Alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref AlertTopic
+
+  AlertFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: python3.12
+      Handler: alert.lambda_handler
+      Role: !GetAtt AlertRole.Arn
+      Timeout: 15
+      CodeUri: ../src/
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+
+  AlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PublishAlertAndWriteLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  S3RemediationFunction:
+    Type: AWS::Serverless::Function
+    Condition: AutoRemediate
+    Properties:
+      Runtime: python3.12
+      Handler: remediate_s3.lambda_handler
+      Role: !GetAtt S3RemediationRole.Arn
+      Timeout: 30
+      CodeUri: ../src/
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+
+  S3RemediationRole:
+    Type: AWS::IAM::Role
+    Condition: AutoRemediate
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RemediateBucketPublicAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:DeleteBucketPolicy
+                  - s3:PutBucketPublicAccessBlock
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  SecurityGroupRemediationFunction:
+    Type: AWS::Serverless::Function
+    Condition: AutoRemediate
+    Properties:
+      Runtime: python3.12
+      Handler: remediate_sg.lambda_handler
+      Role: !GetAtt SecurityGroupRemediationRole.Arn
+      Timeout: 30
+      CodeUri: ../src/
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+
+  SecurityGroupRemediationRole:
+    Type: AWS::IAM::Role
+    Condition: AutoRemediate
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RevokeUnrestrictedAdminPorts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: '*'
+
+  S3SuspiciousApiRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Detect bucket policy and ACL/public-access configuration changes.
+      EventPattern:
+        source: [aws.s3]
+        detail-type: ['AWS API Call via CloudTrail']
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - PutPublicAccessBlock
+            - DeletePublicAccessBlock
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt AlertFunction.Arn
+          Id: AlertS3Changes
+        - !If
+          - AutoRemediate
+          - Arn: !GetAtt S3RemediationFunction.Arn
+            Id: RemediateS3Changes
+          - !Ref AWS::NoValue
+
+  SecurityGroupSuspiciousApiRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Detect EC2 security-group ingress changes.
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: ['AWS API Call via CloudTrail']
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - ModifySecurityGroupRules
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt AlertFunction.Arn
+          Id: AlertSecurityGroupChanges
+        - !If
+          - AutoRemediate
+          - Arn: !GetAtt SecurityGroupRemediationFunction.Arn
+            Id: RemediateSecurityGroupChanges
+          - !Ref AWS::NoValue
+
+  AllowS3RuleToInvokeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3SuspiciousApiRule.Arn
+
+  AllowSgRuleToInvokeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupSuspiciousApiRule.Arn
+
+  AllowS3RuleToInvokeRemediator:
+    Type: AWS::Lambda::Permission
+    Condition: AutoRemediate
+    Properties:
+      FunctionName: !Ref S3RemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3SuspiciousApiRule.Arn
+
+  AllowSgRuleToInvokeRemediator:
+    Type: AWS::Lambda::Permission
+    Condition: AutoRemediate
+    Properties:
+      FunctionName: !Ref SecurityGroupRemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupSuspiciousApiRule.Arn
+
+  PublicLabBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateVulnerableBucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+
+  PublicLabBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateVulnerableBucket
+    Properties:
+      Bucket: !Ref PublicLabBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DeliberatelyPublicReadForLabOnly
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${PublicLabBucket.Arn}/*'
+
+Outputs:
+  AlertTopicArn:
+    Description: SNS topic for incident notifications.
+    Value: !Ref AlertTopic
+  AlertFunctionName:
+    Value: !Ref AlertFunction
+  LabBucketName:
+    Condition: CreateVulnerableBucket
+    Value: !Ref PublicLabBucket
